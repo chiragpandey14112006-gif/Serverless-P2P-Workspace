@@ -1,0 +1,876 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>MESHBOARD // Serverless P2P CRDT Whiteboard & Code Editor</title>
+<style>
+  :root {
+    --bg: #080b12; --panel: #101522; --panel2: #161d30; --border: #25304a;
+    --text: #e2e8f0; --muted: #8494ad; --accent: #818cf8; --cyan: #22d3ee;
+    --ok: #34d399; --warn: #fbbf24; --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body { background: var(--bg); color: var(--text); font-family: system-ui, -apple-system, sans-serif; height: 100vh; display: flex; flex-direction: column; font-size: 13px; overflow: hidden; }
+  header {
+    display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 8px 14px;
+    background: var(--panel); border-bottom: 1px solid var(--border); flex-wrap: wrap;
+  }
+  .brand { font-family: var(--mono); font-weight: 700; display: flex; align-items: center; gap: 8px; }
+  .pill { font-size: 11px; padding: 2px 8px; border-radius: 999px; border: 1px solid rgba(129,140,248,.4); background: rgba(129,140,248,.14); color: var(--accent); }
+  .pill.ok { border-color: rgba(52,211,153,.4); background: rgba(52,211,153,.14); color: var(--ok); }
+  .toolbar { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; }
+  button, select, input[type="color"] {
+    background: var(--panel2); color: var(--text); border: 1px solid var(--border);
+    padding: 5px 9px; border-radius: 6px; font-family: var(--mono); font-size: 11px; cursor: pointer;
+  }
+  button:hover { border-color: var(--accent); }
+  button.active { background: rgba(129,140,248,.22); border-color: var(--accent); color: #fff; }
+  main { flex: 1; display: grid; grid-template-columns: 1.35fr 1fr; min-height: 0; }
+  @media (max-width: 980px) { main { grid-template-columns: 1fr; overflow-y: auto; } body { height: auto; overflow: auto; } }
+  .canvas-pane { position: relative; background: #05070c; border-right: 1px solid var(--border); overflow: hidden; min-height: 420px; }
+  canvas#board { width: 100%; height: 100%; display: block; cursor: crosshair; }
+  .hud {
+    position: absolute; left: 10px; bottom: 10px; background: rgba(16,21,34,.88); border: 1px solid var(--border);
+    padding: 6px 10px; border-radius: 8px; font-family: var(--mono); font-size: 11px; color: var(--muted); pointer-events: none;
+  }
+  .right-pane { display: grid; grid-template-rows: 1fr auto; min-height: 0; background: var(--panel); }
+  .editor-wrap { display: flex; flex-direction: column; min-height: 220px; border-bottom: 1px solid var(--border); }
+  .pane-hdr {
+    padding: 7px 12px; background: var(--panel2); border-bottom: 1px solid var(--border);
+    font-family: var(--mono); font-size: 11px; color: var(--muted); display: flex; justify-content: space-between; align-items: center;
+  }
+  textarea#code-editor {
+    flex: 1; width: 100%; background: #070a10; color: #e2e8f0; border: none; outline: none; resize: none;
+    padding: 12px; font-family: var(--mono); font-size: 13px; line-height: 1.5; tab-size: 2;
+  }
+  .p2p-panel { padding: 10px 12px; display: flex; flex-direction: column; gap: 8px; max-height: 310px; overflow-y: auto; }
+  .p2p-row { display: grid; grid-template-columns: 1fr 122px; gap: 10px; align-items: start; }
+  textarea#sdp-box {
+    width: 100%; height: 92px; background: #070a10; color: var(--cyan); border: 1px solid var(--border);
+    border-radius: 6px; padding: 7px; font-family: var(--mono); font-size: 10px; resize: none;
+  }
+  canvas#qr-canvas { width: 120px; height: 120px; background: #fff; border-radius: 6px; image-rendering: pixelated; border: 2px solid var(--border); }
+  .p2p-actions { display: flex; gap: 6px; flex-wrap: wrap; }
+  .status-line { font-family: var(--mono); font-size: 11px; color: var(--muted); }
+</style>
+</head>
+<body>
+<header>
+  <div class="brand">
+    <span>MESHBOARD // P2P CRDT + QUADTREE</span>
+    <span class="pill" id="site-badge">SITE</span>
+    <span class="pill ok" id="peer-badge">0 PEERS</span>
+  </div>
+  <div class="toolbar">
+    <button class="active" data-tool="pen">Pen</button>
+    <button data-tool="rect">Rect</button>
+    <button data-tool="arrow">Arrow</button>
+    <button data-tool="note">Note</button>
+    <button data-tool="pan">Pan</button>
+    <button data-tool="erase">Erase</button>
+    <input type="color" id="color-pick" value="#22d3ee" title="Stroke Color">
+    <button id="btn-qt" class="active">Quadtree Grid</button>
+    <button id="btn-zoom-reset">Reset View</button>
+    <button id="btn-local-tab">Sync Local Tab</button>
+  </div>
+</header>
+
+<main>
+  <section class="canvas-pane">
+    <canvas id="board"></canvas>
+    <div class="hud" id="board-hud">Objects: 0 | Visible: 0 | Quadtree Nodes: 1 | Zoom: 1.00x</div>
+  </section>
+
+  <aside class="right-pane">
+    <div class="editor-wrap">
+      <div class="pane-hdr">
+        <span>CRDT CODE EDITOR (RGA SEQUENCE)</span>
+        <span id="crdt-stats">Ops: 0 | Pending: 0</span>
+      </div>
+      <textarea id="code-editor" spellcheck="false" placeholder="// Type collaborative code here — out-of-order & dropped packets converge via RGA + Version Vector sync..."></textarea>
+    </div>
+
+    <div class="p2p-panel">
+      <div class="pane-hdr" style="margin:-10px -12px 0;padding:7px 12px;">
+        <span>SERVERLESS WEBRTC SIGNALING (SDP / QR)</span>
+        <span id="rtc-state">IDLE</span>
+      </div>
+      <div class="p2p-actions">
+        <button id="btn-offer">1. Create Offer</button>
+        <button id="btn-accept-offer">2. Paste Offer -> Answer</button>
+        <button id="btn-accept-answer">3. Apply Answer</button>
+        <button id="btn-copy-sdp">Copy SDP</button>
+      </div>
+      <div class="p2p-row">
+        <textarea id="sdp-box" placeholder="Paste remote Offer/Answer JSON/SDP here, or click Create Offer to generate SDP + QR code..."></textarea>
+        <canvas id="qr-canvas" width="120" height="120" title="Scannable SDP QR Code"></canvas>
+      </div>
+      <div class="status-line" id="p2p-status">Ready. Use WebRTC SDP/QR across devices, or "Sync Local Tab" for instant multi-tab demo.</div>
+    </div>
+  </aside>
+</main>
+
+<script id="collab-core">
+(function (root) {
+  'use strict';
+
+  function cmpId(a, b) {
+    if (a[0] !== b[0]) return a[0] - b[0];
+    return a[1] < b[1] ? -1 : (a[1] > b[1] ? 1 : 0);
+  }
+  function idKey(id) { return id === null ? 'ROOT' : `${id[0]}@${id[1]}`; }
+
+  // ═══════════════════════════════════════════════════════════════════════════
+  // 1. RGA SEQUENCE TEXT CRDT WITH CAUSAL BUFFERING & IDEMPOTENT MERGE
+  // ═══════════════════════════════════════════════════════════════════════════
+  class TextCRDT {
+    constructor(siteId) {
+      this.siteId = siteId;
+      this.clock = 0;
+      this.nodes = []; // Ordered list: { id, afterId, ch, deleted }
+      this.byKey = new Map();
+      this.seen = new Set();
+      this.pending = [];
+      this.opLog = [];
+    }
+
+    _visibleNodes() {
+      const out = [];
+      for (let i = 0; i < this.nodes.length; i++) {
+        if (!this.nodes[i].deleted) out.push(this.nodes[i]);
+      }
+      return out;
+    }
+
+    getText() {
+      let s = '';
+      for (let i = 0; i < this.nodes.length; i++) {
+        if (!this.nodes[i].deleted) s += this.nodes[i].ch;
+      }
+      return s;
+    }
+
+    localInsert(visIdx, str) {
+      const ops = [];
+      const vis = this._visibleNodes();
+      let afterId = visIdx <= 0 ? null : vis[Math.min(visIdx, vis.length) - 1].id;
+      for (let i = 0; i < str.length; i++) {
+        this.clock++;
+        const op = { kind: 'text', type: 'ins', id: [this.clock, this.siteId], afterId, ch: str[i] };
+        this.applyOp(op);
+        afterId = op.id;
+        ops.push(op);
+      }
+      return ops;
+    }
+
+    localDelete(visIdx, count = 1) {
+      const ops = [];
+      const vis = this._visibleNodes();
+      for (let i = 0; i < count && visIdx + i < vis.length; i++) {
+        const target = vis[visIdx + i];
+        this.clock++;
+        const op = { kind: 'text', type: 'del', id: [this.clock, this.siteId], targetId: target.id };
+        this.applyOp(op);
+        ops.push(op);
+      }
+      return ops;
+    }
+
+    applyOp(op) {
+      const k = idKey(op.id);
+      if (this.seen.has(k)) return false;
+      this.clock = Math.max(this.clock, op.id[0]);
+
+      if (!this._canIntegrate(op)) {
+        // Avoid duplicating inside pending queue
+        if (!this.pending.some(p => idKey(p.id) === k)) this.pending.push(op);
+        return false;
+      }
+
+      this._integrate(op);
+      // Drain any pending ops whose causal parent just arrived
+      let progress = true;
+      while (progress && this.pending.length > 0) {
+        progress = false;
+        for (let i = 0; i < this.pending.length; i++) {
+          if (this._canIntegrate(this.pending[i])) {
+            const ready = this.pending.splice(i, 1)[0];
+            this._integrate(ready);
+            progress = true;
+            break;
+          }
+        }
+      }
+      return true;
+    }
+
+    _canIntegrate(op) {
+      if (op.type === 'ins') return op.afterId === null || this.byKey.has(idKey(op.afterId));
+      return this.byKey.has(idKey(op.targetId));
+    }
+
+    _integrate(op) {
+      const k = idKey(op.id);
+      if (this.seen.has(k)) return;
+      this.seen.add(k);
+      this.opLog.push(op);
+
+      if (op.type === 'del') {
+        const target = this.byKey.get(idKey(op.targetId));
+        if (target) target.deleted = true;
+        return;
+      }
+
+      // RGA insertion: start after `afterId`, skip any concurrent sibling whose ID > op.id
+      let pos = 0;
+      if (op.afterId !== null) {
+        const parent = this.byKey.get(idKey(op.afterId));
+        pos = this.nodes.indexOf(parent) + 1;
+      }
+      while (pos < this.nodes.length) {
+        const cur = this.nodes[pos];
+        // Stop once we pass the subtree of siblings or reach a smaller ID at same origin
+        if (cmpId(cur.id, op.id) < 0) break;
+        pos++;
+      }
+      const node = { id: op.id, afterId: op.afterId, ch: op.ch, deleted: false };
+      this.nodes.splice(pos, 0, node);
+      this.byKey.set(k, node);
+    }
+  }
+
+  // ═══════════════════════════════════════════════════════════════════════════
+  // 2. LWW-ELEMENT WHITEBOARD CRDT + QUADTREE SPATIAL INDEX
+  // ═══════════════════════════════════════════════════════════════════════════
+  class Quadtree {
+    constructor(bounds, capacity = 6, maxDepth = 10, depth = 0) {
+      this.bounds = bounds; // { x, y, w, h }
+      this.capacity = capacity;
+      this.maxDepth = maxDepth;
+      this.depth = depth;
+      this.items = [];
+      this.children = null;
+    }
+
+    static intersects(a, b) {
+      return !(a.x + a.w < b.x || b.x + b.w < a.x || a.y + a.h < b.y || b.y + b.h < a.y);
+    }
+
+    _subdivide() {
+      const { x, y, w, h } = this.bounds;
+      const hw = w * 0.5, hh = h * 0.5;
+      const d = this.depth + 1;
+      this.children = [
+        new Quadtree({ x, y, w: hw, h: hh }, this.capacity, this.maxDepth, d),
+        new Quadtree({ x: x + hw, y, w: hw, h: hh }, this.capacity, this.maxDepth, d),
+        new Quadtree({ x, y: y + hh, w: hw, h: hh }, this.capacity, this.maxDepth, d),
+        new Quadtree({ x: x + hw, y: y + hh, w: hw, h: hh }, this.capacity, this.maxDepth, d)
+      ];
+      const old = this.items;
+      this.items = [];
+      for (const it of old) this.insert(it);
+    }
+
+    insert(item) {
+      if (!Quadtree.intersects(this.bounds, item.bbox)) return false;
+      if (this.children === null) {
+        this.items.push(item);
+        if (this.items.length > this.capacity && this.depth < this.maxDepth) this._subdivide();
+        return true;
+      }
+      let added = false;
+      for (const c of this.children) if (c.insert(item)) added = true;
+      return added;
+    }
+
+    queryRange(rect, found = new Map()) {
+      if (!Quadtree.intersects(this.bounds, rect)) return found;
+      for (const it of this.items) {
+        if (Quadtree.intersects(it.bbox, rect)) found.set(it.id, it);
+      }
+      if (this.children) {
+        for (const c of this.children) c.queryRange(rect, found);
+      }
+      return found;
+    }
+
+    collectBounds(out = []) {
+      out.push(this.bounds);
+      if (this.children) for (const c of this.children) c.collectBounds(out);
+      return out;
+    }
+  }
+
+  class BoardCRDT {
+    constructor(siteId) {
+      this.siteId = siteId;
+      this.clock = 0;
+      this.shapes = new Map(); // id -> { id, ts: [lamport, site], deleted, data }
+      this.opLog = [];
+      this.seen = new Set();
+      this.qt = new Quadtree({ x: -32768, y: -32768, w: 65536, h: 65536 }, 6, 10);
+      this.dirtyIndex = false;
+    }
+
+    static computeBBox(d) {
+      if (d.type === 'pen') {
+        let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+        for (const pt of d.points) {
+          if (pt[0] < minX) minX = pt[0]; if (pt[1] < minY) minY = pt[1];
+          if (pt[0] > maxX) maxX = pt[0]; if (pt[1] > maxY) maxY = pt[1];
+        }
+        return { x: minX - 6, y: minY - 6, w: Math.max(12, maxX - minX + 12), h: Math.max(12, maxY - minY + 12) };
+      }
+      const x = Math.min(d.x, d.x2 ?? d.x + (d.w || 0));
+      const y = Math.min(d.y, d.y2 ?? d.y + (d.h || 0));
+      const x2 = Math.max(d.x, d.x2 ?? d.x + (d.w || 0));
+      const y2 = Math.max(d.y, d.y2 ?? d.y + (d.h || 0));
+      return { x: x - 6, y: y - 6, w: Math.max(16, x2 - x + 12), h: Math.max(16, y2 - y + 12) };
+    }
+
+    localUpsert(shapeData, existingId = null) {
+      this.clock++;
+      const id = existingId || `${this.clock}:${this.siteId}`;
+      const op = { kind: 'board', id: [this.clock, this.siteId], shapeId: id, deleted: false, data: shapeData };
+      this.applyOp(op);
+      return op;
+    }
+
+    localDelete(shapeId) {
+      this.clock++;
+      const op = { kind: 'board', id: [this.clock, this.siteId], shapeId, deleted: true, data: null };
+      this.applyOp(op);
+      return op;
+    }
+
+    applyOp(op) {
+      const k = idKey(op.id);
+      if (this.seen.has(k)) return false;
+      this.seen.add(k);
+      this.clock = Math.max(this.clock, op.id[0]);
+      this.opLog.push(op);
+
+      const cur = this.shapes.get(op.shapeId);
+      if (!cur || cmpId(op.id, cur.ts) > 0) {
+        const bbox = op.deleted ? { x: 0, y: 0, w: 0, h: 0 } : BoardCRDT.computeBBox(op.data);
+        this.shapes.set(op.shapeId, {
+          id: op.shapeId, ts: op.id, deleted: op.deleted, data: op.data, bbox
+        });
+        this.dirtyIndex = true;
+      }
+      return true;
+    }
+
+    rebuildIndexIfNeeded() {
+      if (!this.dirtyIndex) return;
+      this.qt = new Quadtree({ x: -32768, y: -32768, w: 65536, h: 65536 }, 6, 10);
+      for (const sh of this.shapes.values()) {
+        if (!sh.deleted) this.qt.insert(sh);
+      }
+      this.dirtyIndex = false;
+    }
+
+    queryViewport(rect) {
+      this.rebuildIndexIfNeeded();
+      return Array.from(this.qt.queryRange(rect).values());
+    }
+
+    liveCount() {
+      let c = 0;
+      for (const sh of this.shapes.values()) if (!sh.deleted) c++;
+      return c;
+    }
+  }
+
+  // ═══════════════════════════════════════════════════════════════════════════
+  // 3. ANTI-ENTROPY PEER PROTOCOL (HANDLES DROPPED + OUT-OF-ORDER PACKETS)
+  // ═══════════════════════════════════════════════════════════════════════════
+  class SyncPeer {
+    constructor(siteId) {
+      this.siteId = siteId;
+      this.text = new TextCRDT(siteId);
+      this.board = new BoardCRDT(siteId);
+      this.seq = 0;
+      this.vv = {}; // siteId -> highest contiguous or known seq
+      this.packets = new Map(); // `${site}:${seq}` -> op
+    }
+
+    _recordLocal(ops) {
+      const envelopes = [];
+      for (const op of ops) {
+        this.seq++;
+        const env = { origin: this.siteId, seq: this.seq, op };
+        this.packets.set(`${this.siteId}:${this.seq}`, env);
+        this.vv[this.siteId] = Math.max(this.vv[this.siteId] || 0, this.seq);
+        envelopes.push(env);
+      }
+      return envelopes;
+    }
+
+    insertText(idx, str) { return this._recordLocal(this.text.localInsert(idx, str)); }
+    deleteText(idx, cnt) { return this._recordLocal(this.text.localDelete(idx, cnt)); }
+    upsertShape(data, id = null) { return this._recordLocal([this.board.localUpsert(data, id)]); }
+    deleteShape(id) { return this._recordLocal([this.board.localDelete(id)]); }
+
+    receiveEnvelope(env) {
+      const pk = `${env.origin}:${env.seq}`;
+      if (!this.packets.has(pk)) this.packets.set(pk, env);
+      this.vv[env.origin] = Math.max(this.vv[env.origin] || 0, env.seq);
+      if (env.op.kind === 'text') this.text.applyOp(env.op);
+      else this.board.applyOp(env.op);
+    }
+
+    // Build delta packets missing from remote peer's version vector (or seen set)
+    diffSince(remoteKnownKeys) {
+      const missing = [];
+      for (const [pk, env] of this.packets.entries()) {
+        if (!remoteKnownKeys.has(pk)) missing.push(env);
+      }
+      return missing;
+    }
+
+    getKnownKeys() { return new Set(this.packets.keys()); }
+  }
+
+  // ═══════════════════════════════════════════════════════════════════════════
+  // 4. ZERO-DEPENDENCY ISO/IEC 18004 QR CODE MATRIX ENCODER (BYTE MODE)
+  // ═══════════════════════════════════════════════════════════════════════════
+  const QRCode = (function () {
+    const GF_EXP = new Uint8Array(512), GF_LOG = new Uint8Array(256);
+    for (let x = 1, i = 0; i < 255; i++) {
+      GF_EXP[i] = x; GF_EXP[i + 255] = x; GF_LOG[x] = i;
+      x <<= 1; if (x & 0x100) x ^= 0x11d;
+    }
+    function gfMul(a, b) { return (a === 0 || b === 0) ? 0 : GF_EXP[GF_LOG[a] + GF_LOG[b]]; }
+    function rsGen(deg) {
+      let poly = [1];
+      for (let i = 0; i < deg; i++) {
+        const next = new Array(poly.length + 1).fill(0);
+        for (let j = 0; j < poly.length; j++) {
+          next[j] ^= poly[j];
+          next[j + 1] ^= gfMul(poly[j], GF_EXP[i]);
+        }
+        poly = next;
+      }
+      return poly;
+    }
+    function rsEncode(data, ecLen) {
+      const gen = rsGen(ecLen);
+      const buf = data.concat(new Array(ecLen).fill(0));
+      for (let i = 0; i < data.length; i++) {
+        const coef = buf[i];
+        if (coef !== 0) {
+          for (let j = 0; j < gen.length; j++) buf[i + j] ^= gfMul(gen[j], coef);
+        }
+      }
+      return buf.slice(data.length);
+    }
+    // Versions 1..20 ECC-L total data codewords and block info: [totalDataBytes, ecPerBlock, g1Blocks, g1Data, g2Blocks, g2Data]
+    const SPEC = [
+      null,
+      [19,7,1,19,0,0], [34,10,1,34,0,0], [55,15,1,55,0,0], [80,20,1,80,0,0], [108,26,1,108,0,0],
+      [136,18,2,68,0,0], [156,20,2,78,0,0], [194,24,2,97,0,0], [232,30,2,116,0,0], [274,18,2,68,2,69],
+      [324,20,4,81,0,0], [370,24,2,92,2,93], [428,26,4,107,0,0], [461,30,3,115,1,116], [523,22,5,87,1,88],
+      [589,24,5,98,1,99], [647,28,1,107,5,108], [721,30,5,120,1,121], [795,28,3,113,4,114], [861,28,3,107,5,108],
+      [932,28,4,116,4,117], [1006,28,2,111,7,112], [1094,30,4,121,5,122], [1174,30,6,117,4,118], [1276,26,8,106,4,107]
+    ];
+    const ALIGN_POS = [
+      [], [], [6,18], [6,22], [6,26], [6,30], [6,34], [6,22,38], [6,24,42], [6,26,46], [6,28,50],
+      [6,30,54], [6,32,58], [6,34,62], [6,26,46,66], [6,26,48,70], [6,26,50,74], [6,30,54,78],
+      [6,30,56,82], [6,30,58,86], [6,34,62,90], [6,28,50,72,94], [6,26,50,74,98], [6,30,54,78,102],
+      [6,28,54,80,106], [6,32,58,84,110]
+    ];
+    const FORMAT_L = [0x77C4,0x72F3,0x7DAA,0x789D,0x662F,0x6318,0x6C41,0x6976];
+
+    function encode(text) {
+      const bytes = Array.from(new TextEncoder().encode(text));
+      let ver = 1;
+      while (ver < SPEC.length) {
+        const cap = SPEC[ver][0] - (ver >= 10 ? 3 : 2);
+        if (bytes.length <= cap) break;
+        ver++;
+      }
+      if (ver >= SPEC.length) { bytes.length = SPEC[SPEC.length - 1][0] - 4; ver = SPEC.length - 1; }
+      const [totData, ecPer, g1b, g1d, g2b, g2d] = SPEC[ver];
+      const bits = [];
+      const push = (v, n) => { for (let i = n - 1; i >= 0; i--) bits.push((v >> i) & 1); };
+      push(0b0100, 4);
+      push(bytes.length, ver >= 10 ? 16 : 8);
+      for (const b of bytes) push(b, 8);
+      push(0, Math.min(4, totData * 8 - bits.length));
+      while (bits.length % 8 !== 0) bits.push(0);
+      const cw = [];
+      for (let i = 0; i < bits.length; i += 8) {
+        let v = 0; for (let j = 0; j < 8; j++) v = (v << 1) | bits[i + j];
+        cw.push(v);
+      }
+      for (let i = 0; cw.length < totData; i++) cw.push((i & 1) ? 0x11 : 0xEC);
+
+      const dBlocks = [], eBlocks = [];
+      let p = 0;
+      for (let i = 0; i < g1b; i++) { const b = cw.slice(p, p + g1d); p += g1d; dBlocks.push(b); eBlocks.push(rsEncode(b, ecPer)); }
+      for (let i = 0; i < g2b; i++) { const b = cw.slice(p, p + g2d); p += g2d; dBlocks.push(b); eBlocks.push(rsEncode(b, ecPer)); }
+      const stream = [];
+      const maxD = Math.max(g1d, g2d);
+      for (let i = 0; i < maxD; i++) for (const b of dBlocks) if (i < b.length) stream.push(b[i]);
+      for (let i = 0; i < ecPer; i++) for (const b of eBlocks) stream.push(b[i]);
+
+      const sz = ver * 4 + 17;
+      const mod = Array.from({ length: sz }, () => new Int8Array(sz));
+      const func = Array.from({ length: sz }, () => new Uint8Array(sz));
+      const setF = (r, c, v) => { if (r>=0 && r<sz && c>=0 && c<sz) { mod[r][c] = v ? 1 : 0; func[r][c] = 1; } };
+      const finder = (r0, c0) => {
+        for (let r = -1; r <= 7; r++) for (let c = -1; c <= 7; c++) {
+          const on = (r>=0&&r<=6&&c>=0&&c<=6) && (r===0||r===6||c===0||c===6||(r>=2&&r<=4&&c>=2&&c<=4));
+          setF(r0 + r, c0 + c, on);
+        }
+      };
+      finder(0, 0); finder(0, sz - 7); finder(sz - 7, 0);
+      for (let i = 8; i < sz - 8; i++) { setF(6, i, (i & 1) === 0); setF(i, 6, (i & 1) === 0); }
+      setF(sz - 8, 8, 1);
+      const ap = ALIGN_POS[ver];
+      for (const r of ap) for (const c of ap) {
+        if (func[r][c]) continue;
+        for (let dr = -2; dr <= 2; dr++) for (let dc = -2; dc <= 2; dc++) {
+          setF(r + dr, c + dc, Math.max(Math.abs(dr), Math.abs(dc)) !== 1);
+        }
+      }
+      // Reserve format + version strips
+      for (let i = 0; i < 9; i++) { if (!func[8][i]) func[8][i] = 1; if (!func[i][8]) func[i][8] = 1; }
+      for (let i = 0; i < 8; i++) { func[8][sz - 1 - i] = 1; func[sz - 1 - i][8] = 1; }
+      if (ver >= 7) {
+        let vbits = ver;
+        for (let i = 0; i < 12; i++) vbits = (vbits << 1) ^ ((vbits >> 11) * 0x1F25);
+        const val = (ver << 12) | vbits;
+        for (let i = 0; i < 18; i++) {
+          const b = (val >> i) & 1;
+          setF(Math.floor(i / 3), sz - 11 + (i % 3), b);
+          setF(sz - 11 + (i % 3), Math.floor(i / 3), b);
+        }
+      }
+
+      // Place data bits in zig-zag columns, apply mask 0 (r+c)%2==0
+      let bitIdx = 0;
+      for (let right = sz - 1; right >= 1; right -= 2) {
+        if (right === 6) right = 5;
+        for (let v = 0; v < sz; v++) {
+          for (let j = 0; j < 2; j++) {
+            const c = right - j;
+            const r = (((right + 1) & 2) === 0) ? (sz - 1 - v) : v;
+            if (func[r][c]) continue;
+            const b = bitIdx < stream.length * 8 ? ((stream[bitIdx >> 3] >> (7 - (bitIdx & 7))) & 1) : 0;
+            bitIdx++;
+            mod[r][c] = b ^ (((r + c) & 1) === 0 ? 1 : 0);
+          }
+        }
+      }
+
+      const fmt = FORMAT_L[0];
+      for (let i = 0; i < 15; i++) {
+        const b = (fmt >> i) & 1;
+        if (i < 6) mod[8][i] = b; else if (i < 8) mod[8][i + 1] = b; else mod[8][sz - 15 + i] = b;
+        if (i < 8) mod[sz - 1 - i][8] = b; else if (i < 9) mod[7][8] = b; else mod[14 - i][8] = b;
+      }
+      return { size: sz, matrix: mod, version: ver };
+    }
+    return { encode };
+  })();
+
+  function compactSdp(desc) {
+    const lines = desc.sdp.split(/\r?\n/);
+    const get = (pfx) => (lines.find(l => l.startsWith(pfx)) || '').slice(pfx.length);
+    const cands = lines.filter(l => l.startsWith('a=candidate:') && l.includes(' udp ')).slice(0, 4).map(l => l.slice(12));
+    return JSON.stringify({
+      t: desc.type === 'offer' ? 'o' : 'a',
+      u: get('a=ice-ufrag:'), p: get('a=ice-pwd:'),
+      f: get('a=fingerprint:'), s: get('a=setup:'),
+      m: get('a=mid:') || '0', c: cands
+    });
+  }
+  function expandSdp(raw) {
+    const obj = JSON.parse(raw.trim());
+    if (obj.sdp) return obj;
+    const type = obj.t === 'o' ? 'offer' : 'answer';
+    const sdp = [
+      'v=0', 'o=- 0 2 IN IP4 127.0.0.1', 's=-', 't=0 0',
+      'a=group:BUNDLE ' + (obj.m || '0'), 'a=msid-semantic: WMS',
+      'm=application 9 UDP/DTLS/SCTP webrtc-datachannel', 'c=IN IP4 0.0.0.0',
+      'a=ice-ufrag:' + obj.u, 'a=ice-pwd:' + obj.p, 'a=ice-options:trickle',
+      'a=fingerprint:' + obj.f, 'a=setup:' + (obj.s || 'actpass'),
+      'a=mid:' + (obj.m || '0'), 'a=sctp-port:5000', 'a=max-message-size:262144',
+      ...(obj.c || []).map(c => 'a=candidate:' + c), ''
+    ].join('\r\n');
+    return { type, sdp };
+  }
+  root.COLLAB_CORE = { TextCRDT, BoardCRDT, Quadtree, SyncPeer, QRCode, compactSdp, expandSdp };
+})(typeof globalThis !== 'undefined' ? globalThis : window);
+</script>
+
+<script>
+(function () {
+  if (typeof document === 'undefined') return;
+  const { SyncPeer, QRCode, compactSdp, expandSdp } = window.COLLAB_CORE;
+
+  const siteId = 'S_' + Math.random().toString(36).slice(2, 7).toUpperCase();
+  const peer = new SyncPeer(siteId);
+  document.getElementById('site-badge').textContent = siteId;
+
+  // Seed initial welcome snippet only locally until user edits or syncs
+  const board = document.getElementById('board');
+  const ctx = board.getContext('2d');
+  const editor = document.getElementById('code-editor');
+  let tool = 'pen', showQt = true;
+  let cam = { x: 0, y: 0, zoom: 1 };
+  let drawing = null, panning = null;
+  let bc = null, pc = null, dc = null;
+
+  function renderQR(txt) {
+    const qcan = document.getElementById('qr-canvas'), qctx = qcan.getContext('2d');
+    const qr = QRCode.encode(txt);
+    const quiet = 2, n = qr.size + quiet * 2;
+    qcan.width = n * 3; qcan.height = n * 3;
+    qctx.fillStyle = '#ffffff'; qctx.fillRect(0, 0, qcan.width, qcan.height);
+    qctx.fillStyle = '#000000';
+    for (let r = 0; r < qr.size; r++) {
+      for (let c = 0; c < qr.size; c++) {
+        if (qr.matrix[r][c]) qctx.fillRect((c + quiet) * 3, (r + quiet) * 3, 3, 3);
+      }
+    }
+  }
+
+  function broadcast(envs) {
+    if (!envs || !envs.length) return;
+    const msg = JSON.stringify({ type: 'ops', envs });
+    if (dc && dc.readyState === 'open') dc.send(msg);
+    if (bc) bc.postMessage(msg);
+  }
+
+  function sendSyncHello() {
+    const known = Array.from(peer.getKnownKeys());
+    const msg = JSON.stringify({ type: 'hello', from: siteId, known });
+    if (dc && dc.readyState === 'open') dc.send(msg);
+    if (bc) bc.postMessage(msg);
+  }
+
+  function handleWireMessage(raw) {
+    const msg = typeof raw === 'string' ? JSON.parse(raw) : raw;
+    if (msg.type === 'ops') {
+      for (const e of msg.envs) peer.receiveEnvelope(e);
+      syncEditorFromCRDT();
+      drawBoard();
+    } else if (msg.type === 'hello' && msg.from !== siteId) {
+      const missing = peer.diffSince(new Set(msg.known));
+      if (missing.length) broadcast(missing);
+    }
+  }
+
+  let prevText = '';
+  function syncEditorFromCRDT() {
+    const next = peer.text.getText();
+    if (editor.value !== next) {
+      const pos = editor.selectionStart;
+      editor.value = next;
+      editor.selectionStart = editor.selectionEnd = Math.min(pos, next.length);
+    }
+    prevText = next;
+    document.getElementById('crdt-stats').textContent =
+      `Ops: ${peer.text.opLog.length} | Pending: ${peer.text.pending.length}`;
+  }
+
+  editor.addEventListener('input', () => {
+    const cur = editor.value;
+    let p = 0;
+    while (p < prevText.length && p < cur.length && prevText[p] === cur[p]) p++;
+    let s1 = prevText.length, s2 = cur.length;
+    while (s1 > p && s2 > p && prevText[s1 - 1] === cur[s2 - 1]) { s1--; s2--; }
+    const envs = [];
+    if (s1 > p) envs.push(...peer.deleteText(p, s1 - p));
+    if (s2 > p) envs.push(...peer.insertText(p, cur.slice(p, s2)));
+    prevText = peer.text.getText();
+    broadcast(envs);
+    syncEditorFromCRDT();
+  });
+
+  function screenToWorld(sx, sy) {
+    const r = board.getBoundingClientRect();
+    return [((sx - r.left) - r.width / 2) / cam.zoom + cam.x, ((sy - r.top) - r.height / 2) / cam.zoom + cam.y];
+  }
+
+  function drawBoard() {
+    const w = board.clientWidth, h = board.clientHeight;
+    if (board.width !== w || board.height !== h) { board.width = w; board.height = h; }
+    ctx.fillStyle = '#05070c'; ctx.fillRect(0, 0, w, h);
+    ctx.save();
+    ctx.translate(w / 2, h / 2);
+    ctx.scale(cam.zoom, cam.zoom);
+    ctx.translate(-cam.x, -cam.y);
+
+    const viewRect = { x: cam.x - (w / 2) / cam.zoom, y: cam.y - (h / 2) / cam.zoom, w: w / cam.zoom, h: h / cam.zoom };
+    const visible = peer.board.queryViewport(viewRect);
+
+    if (showQt) {
+      const boxes = peer.board.qt.collectBounds([]);
+      ctx.strokeStyle = 'rgba(129,140,248,0.18)'; ctx.lineWidth = 1 / cam.zoom;
+      for (const b of boxes) ctx.strokeRect(b.x, b.y, b.w, b.h);
+    }
+
+    const renderList = drawing ? visible.concat([{ data: drawing.data }]) : visible;
+    for (const sh of renderList) {
+      const d = sh.data;
+      ctx.strokeStyle = d.color || '#22d3ee'; ctx.fillStyle = d.color || '#22d3ee';
+      ctx.lineWidth = 2.5 / cam.zoom; ctx.lineCap = 'round'; ctx.lineJoin = 'round';
+      if (d.type === 'pen' && d.points.length > 1) {
+        ctx.beginPath();
+        ctx.moveTo(d.points[0][0], d.points[0][1]);
+        for (let i = 1; i < d.points.length; i++) ctx.lineTo(d.points[i][0], d.points[i][1]);
+        ctx.stroke();
+      } else if (d.type === 'rect') {
+        ctx.strokeRect(d.x, d.y, d.x2 - d.x, d.y2 - d.y);
+      } else if (d.type === 'arrow') {
+        ctx.beginPath(); ctx.moveTo(d.x, d.y); ctx.lineTo(d.x2, d.y2); ctx.stroke();
+        const a = Math.atan2(d.y2 - d.y, d.x2 - d.x), hl = 12 / cam.zoom;
+        ctx.beginPath(); ctx.moveTo(d.x2, d.y2);
+        ctx.lineTo(d.x2 - hl * Math.cos(a - 0.45), d.y2 - hl * Math.sin(a - 0.45));
+        ctx.lineTo(d.x2 - hl * Math.cos(a + 0.45), d.y2 - hl * Math.sin(a + 0.45));
+        ctx.closePath(); ctx.fill();
+      } else if (d.type === 'note') {
+        ctx.fillStyle = 'rgba(251,191,36,0.18)'; ctx.fillRect(d.x, d.y, 140, 68);
+        ctx.strokeRect(d.x, d.y, 140, 68);
+        ctx.fillStyle = '#fde68a'; ctx.font = `${12 / cam.zoom}px monospace`;
+        ctx.fillText(d.text || 'Note', d.x + 8, d.y + 24);
+      }
+    }
+    ctx.restore();
+    const qtNodes = peer.board.qt.collectBounds([]).length;
+    document.getElementById('board-hud').textContent =
+      `Objects: ${peer.board.liveCount()} | Culled Visible: ${visible.length} | Quadtree Nodes: ${qtNodes} | Zoom: ${cam.zoom.toFixed(2)}x`;
+  }
+
+  board.onmousedown = (e) => {
+    const [wx, wy] = screenToWorld(e.clientX, e.clientY);
+    if (tool === 'pan' || e.button === 1) { panning = { sx: e.clientX, sy: e.clientY, cx: cam.x, cy: cam.y }; return; }
+    if (tool === 'erase') {
+      const hits = peer.board.queryViewport({ x: wx - 12, y: wy - 12, w: 24, h: 24 });
+      if (hits.length) { broadcast(peer.deleteShape(hits[0].id)); drawBoard(); }
+      return;
+    }
+    const color = document.getElementById('color-pick').value;
+    if (tool === 'note') {
+      const text = prompt('Sticky note label:', 'CRDT Node') || 'Note';
+      broadcast(peer.upsertShape({ type: 'note', x: wx, y: wy, x2: wx + 140, y2: wy + 68, color, text }));
+      drawBoard(); return;
+    }
+    const shapeId = `${Date.now()}:${siteId}`;
+    const data = tool === 'pen' ? { type: 'pen', points: [[wx, wy]], color } : { type: tool, x: wx, y: wy, x2: wx, y2: wy, color };
+    drawing = { shapeId, data };
+  };
+  window.onmousemove = (e) => {
+    if (panning) {
+      cam.x = panning.cx - (e.clientX - panning.sx) / cam.zoom;
+      cam.y = panning.cy - (e.clientY - panning.sy) / cam.zoom;
+      drawBoard(); return;
+    }
+    if (!drawing) return;
+    const [wx, wy] = screenToWorld(e.clientX, e.clientY);
+    if (drawing.data.type === 'pen') drawing.data.points.push([wx, wy]);
+    else { drawing.data.x2 = wx; drawing.data.y2 = wy; }
+    drawBoard();
+  };
+  window.onmouseup = () => {
+    if (drawing) { broadcast(peer.upsertShape(drawing.data, drawing.shapeId)); drawing = null; drawBoard(); }
+    panning = null;
+  };
+  board.addEventListener('wheel', (e) => {
+    e.preventDefault();
+    cam.zoom = Math.max(0.15, Math.min(6, cam.zoom * (e.deltaY < 0 ? 1.12 : 0.89)));
+    drawBoard();
+  }, { passive: false });
+
+  // Toolbar controls
+  document.querySelectorAll('[data-tool]').forEach(b => {
+    b.onclick = () => {
+      document.querySelectorAll('[data-tool]').forEach(x => x.classList.remove('active'));
+      b.classList.add('active'); tool = b.dataset.tool;
+    };
+  });
+  document.getElementById('btn-qt').onclick = (e) => { showQt = !showQt; e.target.classList.toggle('active', showQt); drawBoard(); };
+  document.getElementById('btn-zoom-reset').onclick = () => { cam = { x: 0, y: 0, zoom: 1 }; drawBoard(); };
+
+  // Raw WebRTC PeerConnection (Serverless Copy-Paste SDP / QR)
+  function setupPeerConnection() {
+    if (pc) pc.close();
+    pc = new RTCPeerConnection({ iceServers: [{ urls: 'stun:stun.l.google.com:19302' }] });
+    pc.oniceconnectionstatechange = () => {
+      document.getElementById('rtc-state').textContent = pc.iceConnectionState.toUpperCase();
+      document.getElementById('peer-badge').textContent = dc && dc.readyState === 'open' ? '1 WEBRTC PEER' : '0 PEERS';
+    };
+    pc.ondatachannel = (ev) => wireDataChannel(ev.channel);
+  }
+  function wireDataChannel(ch) {
+    dc = ch;
+    dc.onopen = () => {
+      document.getElementById('peer-badge').textContent = '1 WEBRTC PEER';
+      document.getElementById('p2p-status').textContent = 'WebRTC DataChannel OPEN! Syncing anti-entropy state...';
+      sendSyncHello();
+    };
+    dc.onmessage = (ev) => handleWireMessage(ev.data);
+  }
+  function gatherComplete(conn) {
+    return new Promise((res) => {
+      if (conn.iceGatheringState === 'complete') return res();
+      const t = setTimeout(res, 900);
+      conn.onicegatheringstatechange = () => { if (conn.iceGatheringState === 'complete') { clearTimeout(t); res(); } };
+    });
+  }
+
+  document.getElementById('btn-offer').onclick = async () => {
+    setupPeerConnection();
+    wireDataChannel(pc.createDataChannel('meshboard'));
+    await pc.setLocalDescription(await pc.createOffer());
+    await gatherComplete(pc);
+    const sdpStr = compactSdp(pc.localDescription);
+    document.getElementById('sdp-box').value = sdpStr;
+    renderQR(sdpStr);
+    document.getElementById('p2p-status').textContent = `Compact Offer ready (${sdpStr.length} chars)! Send SDP/QR to peer, paste Answer, then click Apply.`;
+  };
+  document.getElementById('btn-accept-offer').onclick = async () => {
+    try {
+      const offer = expandSdp(document.getElementById('sdp-box').value);
+      setupPeerConnection();
+      await pc.setRemoteDescription(offer);
+      await pc.setLocalDescription(await pc.createAnswer());
+      await gatherComplete(pc);
+      const sdpStr = compactSdp(pc.localDescription);
+      document.getElementById('sdp-box').value = sdpStr;
+      renderQR(sdpStr);
+      document.getElementById('p2p-status').textContent = `Compact Answer generated (${sdpStr.length} chars)! Copy back to Offer peer.`;
+    } catch (e) { document.getElementById('p2p-status').textContent = 'Invalid Offer payload: ' + e.message; }
+  };
+  document.getElementById('btn-accept-answer').onclick = async () => {
+    try {
+      const ans = expandSdp(document.getElementById('sdp-box').value);
+      await pc.setRemoteDescription(ans);
+      document.getElementById('p2p-status').textContent = 'Answer applied — awaiting ICE connection...';
+    } catch (e) { document.getElementById('p2p-status').textContent = 'Invalid Answer payload: ' + e.message; }
+  };
+  document.getElementById('btn-copy-sdp').onclick = () => navigator.clipboard?.writeText(document.getElementById('sdp-box').value);
+
+  document.getElementById('btn-local-tab').onclick = () => {
+    if (!bc) {
+      bc = new BroadcastChannel('meshboard-local-sync');
+      bc.onmessage = (ev) => handleWireMessage(ev.data);
+      document.getElementById('peer-badge').textContent = 'LOCAL TAB SYNC';
+      document.getElementById('p2p-status').textContent = 'Local BroadcastChannel sync active across same-origin tabs!';
+    }
+    sendSyncHello();
+  };
+
+  renderQR('MESHBOARD://' + siteId);
+  window.addEventListener('resize', drawBoard);
+  drawBoard();
+})();
+</script>
+</body>
+</html>
